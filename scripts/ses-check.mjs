@@ -8,6 +8,10 @@
  *   node scripts/ses-check.mjs
  *   node scripts/ses-check.mjs http://localhost:12080/ses
  *   MAILDEV_SES_ENDPOINT=http://localhost:12080/ses node scripts/ses-check.mjs
+ *   MAILDEV_SES_KEY_ID=... MAILDEV_SES_ACCESS_KEY=... node scripts/ses-check.mjs
+ *
+ * Set MAILDEV_SES_KEY_ID / MAILDEV_SES_ACCESS_KEY to the credentials MailDev was
+ * started with; the script then also checks that other credentials are rejected.
  *
  * Exit code is non-zero when any check fails, so it can also run in CI.
  */
@@ -27,11 +31,21 @@ const ENDPOINT = (
 // The REST API lives at the same origin, without the /ses mount point.
 const API_URL = ENDPOINT.replace(/\/ses$/, '')
 const REGION = 'us-east-1'
-// MailDev ignores authentication, but the SDKs insist on some credentials.
+// MailDev accepts any credentials unless it was started with
+// MAILDEV_SES_KEY_ID / MAILDEV_SES_ACCESS_KEY. Point the script at the same
+// values to exercise the credential check; otherwise fall back to an AWS-format
+// pair so the SDKs sign requests exactly like they would against real SES.
 const credentials = {
-  accessKeyId: process.env.AWS_ACCESS_KEY_ID ?? 'maildev',
-  secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY ?? 'maildev',
+  accessKeyId:
+    process.env.MAILDEV_SES_KEY_ID ?? process.env.AWS_ACCESS_KEY_ID ?? 'AKIAIOSFODNN7EXAMPLE',
+  secretAccessKey:
+    process.env.MAILDEV_SES_ACCESS_KEY ??
+    process.env.AWS_SECRET_ACCESS_KEY ??
+    'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
 }
+const credentialsConfigured = Boolean(
+  process.env.MAILDEV_SES_KEY_ID ?? process.env.MAILDEV_SES_ACCESS_KEY
+)
 const clientOptions = { region: REGION, endpoint: ENDPOINT, credentials }
 
 const ses = new SESClient(clientOptions)
@@ -344,6 +358,47 @@ await expectError('validation error', 'BadRequestException', () =>
     })
   )
 )
+
+// --- SES credentials -----------------------------------------------------
+console.log('\nSES credentials')
+if (credentialsConfigured) {
+  const wrongCredentials = {
+    accessKeyId: 'AKIAZZZZZZZZZZZZZZZZ',
+    secretAccessKey: credentials.secretAccessKey,
+  }
+  const wrongV1 = new SESClient({ ...clientOptions, credentials: wrongCredentials })
+  const wrongV2 = new SESv2Client({ ...clientOptions, credentials: wrongCredentials })
+
+  await expectError('v1 rejects a different access key id', 'InvalidClientTokenId', () =>
+    wrongV1.send(
+      new SendEmailV1Command({
+        Source: FROM,
+        Destination: { ToAddresses: [TO] },
+        Message: {
+          Subject: { Data: subject('v1-wrong-key') },
+          Body: { Text: { Data: 'should not be delivered' } },
+        },
+      })
+    )
+  )
+
+  await expectError('v2 rejects a different access key id', 'UnrecognizedClientException', () =>
+    wrongV2.send(
+      new SendEmailV2Command({
+        FromEmailAddress: FROM,
+        Destination: { ToAddresses: [TO] },
+        Content: {
+          Simple: {
+            Subject: { Data: subject('v2-wrong-key') },
+            Body: { Text: { Data: 'should not be delivered' } },
+          },
+        },
+      })
+    )
+  )
+} else {
+  console.log('  - skipped (set MAILDEV_SES_KEY_ID/MAILDEV_SES_ACCESS_KEY to check)')
+}
 
 // --- MailDev storage -----------------------------------------------------
 console.log('\nMailDev storage')

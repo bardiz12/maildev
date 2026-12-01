@@ -24,8 +24,12 @@ email. The `MessageId` in the response is the MailDev email ID.
 
 ## Pointing an SDK at MailDev
 
-Use MailDev's web port plus `/ses` as the endpoint. Credentials are ignored,
-but the SDKs still require some, so any placeholder works.
+Use MailDev's web port plus `/ses` as the endpoint. By default credentials are
+ignored, but the SDKs still require some, so any placeholder works. To make the
+endpoint require a specific key, see [Credentials](#credentials).
+
+> With `MAILDEV_SES_KEY_ID` and `MAILDEV_SES_ACCESS_KEY` set, use those values in
+> the SDK client below instead of the placeholders.
 
 ### SES v1 (`@aws-sdk/client-ses`)
 
@@ -199,13 +203,16 @@ output = json
 endpoint_url = http://localhost:1080/ses
 ```
 
-and any dummy credentials to `~/.aws/credentials`:
+and credentials in `~/.aws/credentials`:
 
 ```ini
 [maildev]
-aws_access_key_id = maildev
-aws_secret_access_key = maildev
+aws_access_key_id = AKIAIOSFODNN7EXAMPLE
+aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
 ```
+
+If MailDev runs with `MAILDEV_SES_KEY_ID` / `MAILDEV_SES_ACCESS_KEY`, put those
+addresses here instead; the profile's key id is what MailDev checks.
 
 Then the profile is all a command needs:
 
@@ -235,11 +242,50 @@ edit the profile or pass `--endpoint-url` explicitly.
 that every message landed in the inbox:
 
 ```bash
-pnpm ses:check                                              # http://localhost:1080/ses
-MAILDEV_SES_ENDPOINT=http://localhost:12080/ses pnpm ses:check
+pnpm ses-check                                              # http://localhost:1080/ses
+MAILDEV_SES_ENDPOINT=http://localhost:12080/ses pnpm ses-check
+```
+
+When MailDev was started with SES credentials, export them too: the script
+signs with `MAILDEV_SES_KEY_ID` / `MAILDEV_SES_ACCESS_KEY` and then also checks
+that a different key id is rejected.
+
+```bash
+MAILDEV_SES_KEY_ID=AKIAIOSFODNN7EXAMPLE \
+MAILDEV_SES_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY \
+MAILDEV_SES_ENDPOINT=http://localhost:12080/ses \
+pnpm ses-check
 ```
 
 The script exits non-zero if any check fails, so it is also usable in CI.
+
+## Credentials
+
+By default the SES endpoints accept requests with any credentials (or none),
+which keeps local development frictionless. Set both of these to require a
+specific pair instead:
+
+| Variable                 | Value                                   |
+| ------------------------ | --------------------------------------- |
+| `MAILDEV_SES_KEY_ID`     | Access key id the client signs with     |
+| `MAILDEV_SES_ACCESS_KEY` | Secret access key the client signs with |
+
+```bash
+MAILDEV_SES_KEY_ID=AKIAIOSFODNN7EXAMPLE \
+MAILDEV_SES_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY \
+maildev
+```
+
+Requests signed with a different access key id are rejected with
+`InvalidClientTokenId` (v1) or `UnrecognizedClientException` (v2), and unsigned
+requests with `MissingAuthenticationToken` / `UnrecognizedClientException`.
+MailDev checks the access key id only; the secret is what the client signs with,
+and a local emulator has no reason to re-derive the signature.
+
+The two variables must be set together. When `MAILDEV_OUTGOING_SECURE` is
+enabled, their values must also use AWS's format — `AKIA` plus 16 uppercase
+letters or digits for the key id, and 40 base64 characters for the secret — so
+a realistic pair is used instead of `maildev`/`maildev`.
 
 ## Parameters
 

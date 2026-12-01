@@ -56,6 +56,15 @@ describe('SES API emulation', () => {
     return storage.getAll()
   }
 
+  /** Restart the API server with optional SES credentials */
+  async function restartAPI(ses?: {
+    credentials: { keyId: string; accessKey: string }
+  }): Promise<void> {
+    await api.stop()
+    api = createAPIServer({ storage, smtp, port: 0, ...(ses ? { ses } : {}) })
+    await api.start()
+  }
+
   describe('SES v1 SendEmail', () => {
     it('stores a text message and returns the SES XML response', async () => {
       const response = await sendV1({
@@ -635,6 +644,111 @@ describe('SES API emulation', () => {
       } finally {
         await based.stop()
       }
+    })
+    describe('SES credentials', () => {
+      const credentials = {
+        keyId: 'AKIAIOSFODNN7EXAMPLE',
+        accessKey: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+      }
+
+      /** A SigV4 Authorization header, as an AWS client would send it */
+      const authorization = (keyId: string) =>
+        `AWS4-HMAC-SHA256 Credential=${keyId}/20240101/us-east-1/ses/aws4_request, ` +
+        'SignedHeaders=content-type;host;x-amz-date, Signature=deadbeef'
+
+      const v1Payload = () =>
+        new URLSearchParams({
+          Action: 'SendEmail',
+          Source: 'sender@example.com',
+          'Destination.ToAddresses.member.1': 'to@example.com',
+          'Message.Subject.Data': 'Signed message',
+          'Message.Body.Text.Data': 'body',
+        }).toString()
+
+      const v2Payload = () =>
+        JSON.stringify({
+          FromEmailAddress: 'sender@example.com',
+          Destination: { ToAddresses: ['to@example.com'] },
+          Content: {
+            Simple: {
+              Subject: { Data: 'Signed message' },
+              Body: { Text: { Data: 'body' } },
+            },
+          },
+        })
+
+      beforeEach(async () => {
+        await restartAPI({ credentials })
+      })
+
+      it('rejects unsigned v1 requests', async () => {
+        const response = await api.server.inject({
+          method: 'POST',
+          url: '/ses/',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          payload: v1Payload(),
+        })
+
+        expect(response.statusCode).toBe(403)
+        expect(response.body).toContain('MissingAuthenticationToken')
+      })
+
+      it('rejects v1 requests signed with another access key id', async () => {
+        const response = await api.server.inject({
+          method: 'POST',
+          url: '/ses/',
+          headers: {
+            'content-type': 'application/x-www-form-urlencoded',
+            authorization: authorization('AKIAZZZZZZZZZZZZZZZZ'),
+          },
+          payload: v1Payload(),
+        })
+
+        expect(response.statusCode).toBe(403)
+        expect(response.body).toContain('InvalidClientTokenId')
+      })
+
+      it('accepts v1 requests signed with the configured key id', async () => {
+        const response = await api.server.inject({
+          method: 'POST',
+          url: '/ses/',
+          headers: {
+            'content-type': 'application/x-www-form-urlencoded',
+            authorization: authorization(credentials.keyId),
+          },
+          payload: v1Payload(),
+        })
+
+        expect(response.statusCode).toBe(200)
+        expect((await storedEmails())[0]!.subject).toBe('Signed message')
+      })
+
+      it('rejects unsigned v2 requests in the v2 error format', async () => {
+        const response = await api.server.inject({
+          method: 'POST',
+          url: '/ses/v2/email/outbound-emails',
+          headers: { 'content-type': 'application/json' },
+          payload: v2Payload(),
+        })
+
+        expect(response.statusCode).toBe(403)
+        expect(response.headers['x-amzn-errortype']).toBe('UnrecognizedClientException')
+      })
+
+      it('accepts v2 requests signed with the configured key id', async () => {
+        const response = await api.server.inject({
+          method: 'POST',
+          url: '/ses/v2/email/outbound-emails',
+          headers: {
+            'content-type': 'application/json',
+            authorization: authorization(credentials.keyId),
+          },
+          payload: v2Payload(),
+        })
+
+        expect(response.statusCode).toBe(200)
+        expect(response.json()).toEqual({ MessageId: expect.any(String) })
+      })
     })
   })
 })

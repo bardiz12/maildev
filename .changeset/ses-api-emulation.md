@@ -18,6 +18,11 @@ Unsupported operations under the same mount point answer in the caller's
 format (`InvalidAction` XML or a JSON `BadRequestException`) rather than a
 generic 404.
 
+By default any (or no) credentials are accepted. Setting both
+`MAILDEV_SES_KEY_ID` and `MAILDEV_SES_ACCESS_KEY` makes the endpoints require
+requests signed with that access key id, so a shared MailDev cannot be used with
+unrelated credentials.
+
 Both versions feed `SMTPServer.receiveEmail()`, a new public entry point that
 runs a message from any transport through the existing parse, attachment and
 storage pipeline — so SES messages appear in the inbox and web UI exactly like

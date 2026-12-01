@@ -22,6 +22,7 @@ import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from
 import { randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { parseEmailBuffer, type SMTPServer } from '@maildev/smtp'
+import type { SESCredentials } from './types.js'
 
 /** XML namespace used by the SES v1 Query API responses */
 const SES_NAMESPACE = 'http://ses.amazonaws.com/doc/2010-12-01/'
@@ -37,6 +38,9 @@ const V2_OUTBOUND_PATH = '/v2/email/outbound-emails'
  */
 const DEFAULT_BODY_LIMIT = 50 * 1024 * 1024
 
+/**
+ * Amazon SES route options
+ */
 export interface SESRoutesOptions {
   /** Base path the API is mounted under, e.g. '' or '/maildev' */
   basePath: string
@@ -44,6 +48,8 @@ export interface SESRoutesOptions {
   getSMTPServer: () => SMTPServer | undefined
   /** Maximum accepted request size in bytes */
   bodyLimit?: number
+  /** When set, requests must present this access key id */
+  credentials?: SESCredentials
 }
 
 /**
@@ -150,6 +156,7 @@ export function registerSESRoutes(app: FastifyInstance, options: SESRoutesOption
       const action = params.get('Action')
 
       try {
+        requireSESCredentials(request, options, false)
         switch (action) {
           case 'SendEmail':
             return reply.send(
@@ -189,6 +196,7 @@ export function registerSESRoutes(app: FastifyInstance, options: SESRoutesOption
       setSESHeaders(reply, requestId)
 
       try {
+        requireSESCredentials(request, options, true)
         const body = parseJSONBody(request.body)
         const content = body.Content
 
@@ -213,7 +221,14 @@ export function registerSESRoutes(app: FastifyInstance, options: SESRoutesOption
         request.log.error(error)
         return reply
           .status(sesError.statusCode)
-          .send(v2Error(sesError.statusCode, sesError.message, reply))
+          .send(
+            v2Error(
+              sesError.statusCode,
+              sesError.message,
+              reply,
+              sesError.statusCode === 403 ? sesError.code : undefined
+            )
+          )
       }
     }
 
@@ -245,6 +260,48 @@ export function registerSESRoutes(app: FastifyInstance, options: SESRoutesOption
       return reply.status(400).send(xmlError('InvalidAction', message, requestId))
     })
   })
+}
+
+/** Extracts `<id>` from a SigV4 `Credential=<id>/<date>/...` header value */
+const CREDENTIAL_PATTERN = /Credential=([^,\s]+)/
+
+/**
+ * Enforce the configured SES access key id
+ *
+ * AWS SDKs sign every request with SigV4, so the identifier is always in the
+ * Authorization header (`Credential=<id>/<date>/<region>/<service>/...`).
+ * MailDev checks that identifier only: the secret is what the client signs
+ * with, and a local emulator has no reason to re-derive the signature.
+ */
+function requireSESCredentials(
+  request: FastifyRequest,
+  options: SESRoutesOptions,
+  isV2: boolean
+): void {
+  const credentials = options.credentials
+  if (!credentials) {
+    return
+  }
+
+  const header = request.headers.authorization
+  const presented =
+    typeof header === 'string' ? CREDENTIAL_PATTERN.exec(header)?.[1]?.split('/')[0] : undefined
+
+  if (!presented) {
+    throw new SESError(
+      isV2 ? 'UnrecognizedClientException' : 'MissingAuthenticationToken',
+      'Request is missing AWS credentials. Configure the client with the SES access key id MailDev expects.',
+      403
+    )
+  }
+
+  if (presented !== credentials.keyId) {
+    throw new SESError(
+      isV2 ? 'UnrecognizedClientException' : 'InvalidClientTokenId',
+      'The security token included in the request is invalid.',
+      403
+    )
+  }
 }
 
 /**
@@ -675,8 +732,16 @@ function xmlError(code: string, message: string, requestId: string): string {
  * The v2 protocol carries the error code in `x-amzn-errortype` and the message
  * in the body; the SDKs prefer modelled codes such as `BadRequestException`.
  */
-function v2Error(statusCode: number, message: string, reply: FastifyReply): { message: string } {
-  reply.header('x-amzn-errortype', statusCode >= 500 ? 'InternalFailure' : 'BadRequestException')
+function v2Error(
+  statusCode: number,
+  message: string,
+  reply: FastifyReply,
+  code?: string
+): { message: string } {
+  reply.header(
+    'x-amzn-errortype',
+    code ?? (statusCode >= 500 ? 'InternalFailure' : 'BadRequestException')
+  )
   return { message }
 }
 

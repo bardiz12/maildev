@@ -592,6 +592,7 @@ export class APIServer extends EventEmitter {
     registerSESRoutes(this.app, {
       basePath,
       getSMTPServer: () => this.smtp,
+      ...(this.options.ses?.credentials ? { credentials: this.options.ses.credentials } : {}),
     })
 
     // Reload emails from directory
