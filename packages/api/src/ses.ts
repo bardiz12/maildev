@@ -2,27 +2,32 @@
  * @maildev/api - Amazon SES emulation
  *
  * MailDev's inbox is normally filled over SMTP. Applications built against the
- * Amazon SES SDK send over HTTPS instead, so this module implements the small
- * slice of the SES Query API needed to point such an application at MailDev:
- * `SendEmail` and `SendRawEmail`.
+ * Amazon SES SDKs send over HTTPS instead, so this module implements the small
+ * slice of the SES APIs needed to point such an application at MailDev:
+ * `SendEmail` and `SendRawEmail`, in both the SES v1 (Query/XML) and SES v2
+ * (REST/JSON) flavours.
  *
- * Both actions hand the message to `SMTPServer.receiveEmail()`, which runs it
+ * Everything is served under `<basePath>/ses`:
+ *
+ *   POST /ses/                          SES v1 Query API
+ *   POST /ses/v2/email/outbound-emails  SES v2 SendEmail
+ *
+ * Both flavours hand the message to `SMTPServer.receiveEmail()`, which runs it
  * through the same parse, attachment and storage path as SMTP mail — so SES
  * messages appear in the web UI, fire the `new` event, and can be relayed like
  * anything else.
- *
- * Requests are form-encoded against the server root, which is where the AWS
- * SDKs post when they are given MailDev as their endpoint. Responses are the
- * XML documents the SDKs expect.
  */
 
-import type { FastifyError, FastifyInstance, FastifyReply } from 'fastify'
+import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { parseEmailBuffer, type SMTPServer } from '@maildev/smtp'
 
-/** XML namespace used by the SES Query API responses */
+/** XML namespace used by the SES v1 Query API responses */
 const SES_NAMESPACE = 'http://ses.amazonaws.com/doc/2010-12-01/'
+
+/** Path the SES v2 SDKs post to, relative to the SES mount point */
+const V2_OUTBOUND_PATH = '/v2/email/outbound-emails'
 
 /**
  * Upper bound on a request body
@@ -42,27 +47,74 @@ export interface SESRoutesOptions {
 }
 
 /**
- * A request-level failure that maps onto an SES error response
+ * A request-level failure, rendered in whichever format the caller speaks
  */
-class SESRequestError extends Error {
+class SESError extends Error {
   constructor(
     readonly code: string,
     message: string,
     readonly statusCode = 400
   ) {
     super(message)
-    this.name = 'SESRequestError'
+    this.name = 'SESError'
+  }
+}
+
+/** A validated message ready to be composed and stored */
+interface StructuredMail {
+  source: string
+  to: string[]
+  cc: string[]
+  bcc: string[]
+  replyTo: string[]
+  returnPath: string | undefined
+  subject: string
+  text: string | undefined
+  html: string | undefined
+  headers: Array<{ name: string; value: string }>
+}
+
+/** A pre-built message ready to be stored */
+interface RawMail {
+  data: Buffer
+  from: string | undefined
+  recipients: string[]
+}
+
+/** One SES v2 `SendEmail` request body, limited to the fields MailDev reads */
+interface SESv2SendEmailRequest {
+  FromEmailAddress?: unknown
+  Destination?: {
+    ToAddresses?: unknown
+    CcAddresses?: unknown
+    BccAddresses?: unknown
+  }
+  ReplyToAddresses?: unknown
+  Content?: {
+    Simple?: {
+      Subject?: { Data?: unknown }
+      Body?: {
+        Text?: { Data?: unknown }
+        Html?: { Data?: unknown }
+      }
+      Headers?: unknown
+    }
+    Raw?: { Data?: unknown }
+    Template?: unknown
   }
 }
 
 /**
- * Register the SES Query API endpoint
+ * Register the SES endpoints
  *
  * Encapsulated in its own Fastify context so the form content-type parser and
- * XML errors stay scoped to these routes.
+ * the error format stay scoped to these routes.
  */
 export function registerSESRoutes(app: FastifyInstance, options: SESRoutesOptions): void {
   app.register(async (instance) => {
+    const sesPath = `${options.basePath}/ses`
+    const bodyLimit = options.bodyLimit ?? DEFAULT_BODY_LIMIT
+
     instance.addContentTypeParser(
       'application/x-www-form-urlencoded',
       { parseAs: 'string' },
@@ -72,108 +124,248 @@ export function registerSESRoutes(app: FastifyInstance, options: SESRoutesOption
     )
 
     // Body-too-large and other Fastify-level failures happen before the route
-    // handler, but SDK clients still expect XML rather than a JSON blob.
-    instance.setErrorHandler((error: FastifyError, _request, reply) => {
+    // handler, but SDK clients still expect the service's own error format.
+    instance.setErrorHandler((error: FastifyError, request, reply) => {
+      const requestId = randomUUID()
+      const isV2 = isV2Request(request)
+
+      setSESHeaders(reply, requestId)
+      const statusCode = error.statusCode ?? 500
+
+      if (isV2) {
+        return reply.status(statusCode).send(v2Error(statusCode, error.message, reply))
+      }
+
+      const code = statusCode === 413 ? 'InvalidParameterValue' : 'InternalFailure'
+      reply.type('text/xml; charset=utf-8')
+      return reply.status(statusCode).send(xmlError(code, error.message, requestId))
+    })
+
+    const v1Handler = async (request: FastifyRequest, reply: FastifyReply) => {
       const requestId = randomUUID()
       setSESHeaders(reply, requestId)
       reply.type('text/xml; charset=utf-8')
 
-      const statusCode = error.statusCode ?? 500
-      const code = statusCode === 413 ? 'InvalidParameterValue' : 'InternalFailure'
-      return reply.status(statusCode).send(errorResponse(code, error.message, requestId))
-    })
+      const params = new URLSearchParams(typeof request.body === 'string' ? request.body : '')
+      const action = params.get('Action')
 
-    instance.post(
-      `${options.basePath}/`,
-      { bodyLimit: options.bodyLimit ?? DEFAULT_BODY_LIMIT },
-      async (request, reply) => {
-        const requestId = randomUUID()
-        setSESHeaders(reply, requestId)
-        reply.type('text/xml; charset=utf-8')
-
-        const body = typeof request.body === 'string' ? request.body : ''
-        const params = new URLSearchParams(body)
-        const action = params.get('Action')
-
-        try {
-          const smtp = options.getSMTPServer()
-          if (!smtp) {
-            throw new SESRequestError(
-              'ServiceUnavailable',
-              'MailDev was started without an SMTP server, so SES messages cannot be stored',
-              503
-            )
-          }
-
-          switch (action) {
-            case 'SendEmail': {
-              const messageId = await handleSendEmail(smtp, params)
-              return reply.send(successResponse(action, messageId, requestId))
-            }
-            case 'SendRawEmail': {
-              const messageId = await handleSendRawEmail(smtp, params)
-              return reply.send(successResponse(action, messageId, requestId))
-            }
-            default: {
-              throw new SESRequestError(
-                'InvalidAction',
-                action
-                  ? `The action ${action} is not supported by MailDev`
-                  : 'Missing required parameter: Action'
+      try {
+        switch (action) {
+          case 'SendEmail':
+            return reply.send(
+              xmlSuccess(
+                'SendEmail',
+                await sendStructured(requireSMTP(options), mailFromParams(params)),
+                requestId
               )
-            }
-          }
-        } catch (error) {
-          const sesError =
-            error instanceof SESRequestError
-              ? error
-              : new SESRequestError(
-                  'InternalFailure',
-                  error instanceof Error ? error.message : 'Unknown error',
-                  500
-                )
-
-          request.log.error(error)
-          return reply
-            .status(sesError.statusCode)
-            .send(errorResponse(sesError.code, sesError.message, requestId))
+            )
+          case 'SendRawEmail':
+            return reply.send(
+              xmlSuccess(
+                'SendRawEmail',
+                await sendRaw(requireSMTP(options), rawFromParams(params)),
+                requestId
+              )
+            )
+          default:
+            throw new SESError(
+              'InvalidAction',
+              action
+                ? `The action ${action} is not supported by MailDev`
+                : 'Missing required parameter: Action'
+            )
         }
+      } catch (error) {
+        const sesError = toSESError(error)
+        request.log.error(error)
+        return reply
+          .status(sesError.statusCode)
+          .send(xmlError(sesError.code, sesError.message, requestId))
       }
-    )
+    }
+
+    const v2Handler = async (request: FastifyRequest, reply: FastifyReply) => {
+      const requestId = randomUUID()
+      setSESHeaders(reply, requestId)
+
+      try {
+        const body = parseJSONBody(request.body)
+        const content = body.Content
+
+        if (!content || typeof content !== 'object') {
+          throw new SESError('BadRequestException', 'Missing required parameter: Content')
+        }
+
+        let messageId: string
+        if (content.Raw !== undefined) {
+          messageId = await sendRaw(requireSMTP(options), rawFromV2(body, content.Raw))
+        } else if (content.Simple !== undefined) {
+          messageId = await sendStructured(requireSMTP(options), mailFromV2(body, content.Simple))
+        } else if (content.Template !== undefined) {
+          throw new SESError('BadRequestException', 'Content.Template is not supported by MailDev')
+        } else {
+          throw new SESError('BadRequestException', 'Content must contain Simple, Raw or Template')
+        }
+
+        return reply.send({ MessageId: messageId })
+      } catch (error) {
+        const sesError = toSESError(error)
+        request.log.error(error)
+        return reply
+          .status(sesError.statusCode)
+          .send(v2Error(sesError.statusCode, sesError.message, reply))
+      }
+    }
+
+    // The v1 query protocol has no path of its own; clients point their
+    // endpoint at the mount point and post to its root. Both spellings are
+    // accepted because SDKs differ on whether they keep the trailing slash.
+    for (const path of [sesPath, `${sesPath}/`]) {
+      instance.post(path, { bodyLimit }, v1Handler)
+    }
+
+    for (const path of [`${sesPath}${V2_OUTBOUND_PATH}`, `${sesPath}${V2_OUTBOUND_PATH}/`]) {
+      instance.post(path, { bodyLimit }, v2Handler)
+    }
+
+    // Anything else under the SES mount point is an operation MailDev doesn't
+    // implement. Answer in the caller's format instead of a generic 404.
+    instance.all(`${sesPath}/*`, async (request, reply) => {
+      const requestId = randomUUID()
+      const isV2 = isV2Request(request)
+      const message = `${request.method} ${request.url} is not implemented by MailDev. Only SendEmail and SendRawEmail are supported.`
+
+      setSESHeaders(reply, requestId)
+
+      if (isV2) {
+        return reply.status(400).send(v2Error(400, message, reply))
+      }
+
+      reply.type('text/xml; charset=utf-8')
+      return reply.status(400).send(xmlError('InvalidAction', message, requestId))
+    })
   })
 }
 
 /**
- * Handle `SendEmail`: compose a MIME message from the structured parameters
+ * Get the SMTP server, or fail the request when MailDev runs without one
  */
-async function handleSendEmail(smtp: SMTPServer, params: URLSearchParams): Promise<string> {
-  const source = required(params, 'Source')
-  const subject = required(params, 'Message.Subject.Data')
+function requireSMTP(options: SESRoutesOptions): SMTPServer {
+  const smtp = options.getSMTPServer()
+  if (!smtp) {
+    throw new SESError(
+      'ServiceUnavailable',
+      'MailDev was started without an SMTP server, so SES messages cannot be stored',
+      503
+    )
+  }
+  return smtp
+}
+
+/**
+ * Validate and compose an SES v1 `SendEmail` request
+ */
+function mailFromParams(params: URLSearchParams): StructuredMail {
   const text = params.get('Message.Body.Text.Data') ?? undefined
   const html = params.get('Message.Body.Html.Data') ?? undefined
 
   if (text === undefined && html === undefined) {
-    throw new SESRequestError(
-      'InvalidParameterValue',
-      'Message.Body must contain Text.Data or Html.Data'
-    )
+    throw new SESError('InvalidParameterValue', 'Message.Body must contain Text.Data or Html.Data')
   }
 
-  const to = members(params, 'Destination.ToAddresses')
-  const cc = members(params, 'Destination.CcAddresses')
-  const bcc = members(params, 'Destination.BccAddresses')
-  const recipients = [...to, ...cc, ...bcc]
+  return {
+    source: required(params.get('Source'), 'Source'),
+    to: members(params, 'Destination.ToAddresses'),
+    cc: members(params, 'Destination.CcAddresses'),
+    bcc: members(params, 'Destination.BccAddresses'),
+    replyTo: members(params, 'ReplyToAddresses'),
+    returnPath: params.get('ReturnPath') || undefined,
+    subject: required(params.get('Message.Subject.Data'), 'Message.Subject.Data'),
+    text,
+    html,
+    headers: [],
+  }
+}
+
+/**
+ * Validate and decode an SES v1 `SendRawEmail` request
+ */
+function rawFromParams(params: URLSearchParams): RawMail {
+  return {
+    data: decodeBase64(required(params.get('RawMessage.Data'), 'RawMessage.Data')),
+    from: params.get('Source') || params.get('ReturnPath') || undefined,
+    recipients: [
+      ...members(params, 'Destinations'),
+      ...members(params, 'Destination.ToAddresses'),
+      ...members(params, 'Destination.CcAddresses'),
+      ...members(params, 'Destination.BccAddresses'),
+    ],
+  }
+}
+
+/**
+ * Validate an SES v2 `SendEmail` request whose content is `Simple`
+ */
+function mailFromV2(
+  body: SESv2SendEmailRequest,
+  simple: NonNullable<NonNullable<SESv2SendEmailRequest['Content']>['Simple']>
+): StructuredMail {
+  const text = optionalString(simple.Body?.Text?.Data, 'Content.Simple.Body.Text.Data')
+  const html = optionalString(simple.Body?.Html?.Data, 'Content.Simple.Body.Html.Data')
+
+  if (text === undefined && html === undefined) {
+    throw new SESError('BadRequestException', 'Content.Simple.Body must contain Text or Html')
+  }
+
+  return {
+    source: required(optionalString(body.FromEmailAddress, 'FromEmailAddress'), 'FromEmailAddress'),
+    to: stringList(body.Destination?.ToAddresses, 'Destination.ToAddresses'),
+    cc: stringList(body.Destination?.CcAddresses, 'Destination.CcAddresses'),
+    bcc: stringList(body.Destination?.BccAddresses, 'Destination.BccAddresses'),
+    replyTo: stringList(body.ReplyToAddresses, 'ReplyToAddresses'),
+    returnPath: undefined,
+    subject: required(
+      optionalString(simple.Subject?.Data, 'Content.Simple.Subject.Data'),
+      'Content.Simple.Subject.Data'
+    ),
+    text,
+    html,
+    headers: v2Headers(simple.Headers),
+  }
+}
+
+/**
+ * Validate an SES v2 `SendEmail` request whose content is `Raw`
+ */
+function rawFromV2(
+  body: SESv2SendEmailRequest,
+  raw: NonNullable<NonNullable<SESv2SendEmailRequest['Content']>['Raw']>
+): RawMail {
+  const encoded = required(optionalString(raw.Data, 'Content.Raw.Data'), 'Content.Raw.Data')
+
+  return {
+    data: decodeBase64(encoded),
+    from: optionalString(body.FromEmailAddress, 'FromEmailAddress'),
+    recipients: [
+      ...stringList(body.Destination?.ToAddresses, 'Destination.ToAddresses'),
+      ...stringList(body.Destination?.CcAddresses, 'Destination.CcAddresses'),
+      ...stringList(body.Destination?.BccAddresses, 'Destination.BccAddresses'),
+    ],
+  }
+}
+
+/**
+ * Compose a structured message and store it
+ */
+async function sendStructured(smtp: SMTPServer, mail: StructuredMail): Promise<string> {
+  const recipients = [...mail.to, ...mail.cc, ...mail.bcc]
 
   if (recipients.length === 0) {
-    throw new SESRequestError(
-      'InvalidParameterValue',
-      'Destination must contain at least one recipient'
-    )
+    throw new SESError('InvalidParameterValue', 'Destination must contain at least one recipient')
   }
 
-  const replyTo = members(params, 'ReplyToAddresses')
-  const returnPath = params.get('ReturnPath') || source
-  const message = composeMessage({ source, to, cc, replyTo, subject, text, html })
+  const message = composeMessage(mail)
+  const returnPath = mail.returnPath || mail.source
 
   return smtp.receiveEmail(Readable.from([Buffer.from(message, 'utf8')]), {
     from: envelopeAddress(returnPath),
@@ -184,34 +376,15 @@ async function handleSendEmail(smtp: SMTPServer, params: URLSearchParams): Promi
 }
 
 /**
- * Handle `SendRawEmail`: forward the base64 message exactly as submitted
+ * Store a pre-built message, deriving the envelope from its headers when the
+ * request didn't say where the mail goes
  */
-async function handleSendRawEmail(smtp: SMTPServer, params: URLSearchParams): Promise<string> {
-  const encoded = required(params, 'RawMessage.Data').replace(/\s+/g, '')
+async function sendRaw(smtp: SMTPServer, mail: RawMail): Promise<string> {
+  let from = mail.from ?? ''
+  let recipients = mail.recipients
 
-  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) {
-    throw new SESRequestError('InvalidParameterValue', 'RawMessage.Data must be base64 encoded')
-  }
-
-  const raw = Buffer.from(encoded, 'base64')
-  if (raw.length === 0) {
-    throw new SESRequestError('InvalidParameterValue', 'RawMessage.Data is empty')
-  }
-
-  let from = params.get('Source') || params.get('ReturnPath') || ''
-  let recipients = [
-    ...members(params, 'Destinations'),
-    ...members(params, 'Destination.ToAddresses'),
-    ...members(params, 'Destination.CcAddresses'),
-    ...members(params, 'Destination.BccAddresses'),
-  ]
-
-  // The SES API allows omitting Source and the destination lists for raw
-  // messages, in which case the recipients come from the headers. Parsing the
-  // message a second time here is wasteful but keeps that case working, and
-  // only happens when the request itself didn't say where the mail goes.
-  if (!from || recipients.length === 0) {
-    const parsed = await parseEmailBuffer(raw)
+  if (recipients.length === 0 || from === '') {
+    const parsed = await parseEmailBuffer(mail.data)
     from ||= parsed.from?.[0]?.address ?? ''
     if (recipients.length === 0) {
       recipients = [...(parsed.to ?? []), ...(parsed.cc ?? []), ...(parsed.bcc ?? [])].map(
@@ -221,13 +394,13 @@ async function handleSendRawEmail(smtp: SMTPServer, params: URLSearchParams): Pr
   }
 
   if (recipients.length === 0) {
-    throw new SESRequestError(
+    throw new SESError(
       'InvalidParameterValue',
       'SendRawEmail requires Destinations or a message with To, Cc or Bcc headers'
     )
   }
 
-  return smtp.receiveEmail(Readable.from([raw]), {
+  return smtp.receiveEmail(Readable.from([mail.data]), {
     from: from ? envelopeAddress(from) : null,
     to: recipients.map(envelopeAddress),
     host: 'ses',
@@ -235,41 +408,32 @@ async function handleSendRawEmail(smtp: SMTPServer, params: URLSearchParams): Pr
   })
 }
 
-interface ComposeMessageInput {
-  source: string
-  to: string[]
-  cc: string[]
-  replyTo: string[]
-  subject: string
-  text?: string | undefined
-  html?: string | undefined
-}
-
 /**
- * Compose a MIME message from `SendEmail` parameters
+ * Compose a MIME message from a structured request
  *
  * Bodies are base64 encoded so any content survives the trip, and a text+HTML
  * pair becomes `multipart/alternative` the way SES would deliver it.
  */
-function composeMessage(input: ComposeMessageInput): string {
+function composeMessage(mail: StructuredMail): string {
   const headers = [
-    `From: ${header('From', input.source)}`,
-    ...(input.to.length > 0
-      ? [`To: ${input.to.map((value) => header('To', value)).join(', ')}`]
+    `From: ${header('From', mail.source)}`,
+    ...(mail.to.length > 0
+      ? [`To: ${mail.to.map((value) => header('To', value)).join(', ')}`]
       : []),
-    ...(input.cc.length > 0
-      ? [`Cc: ${input.cc.map((value) => header('Cc', value)).join(', ')}`]
+    ...(mail.cc.length > 0
+      ? [`Cc: ${mail.cc.map((value) => header('Cc', value)).join(', ')}`]
       : []),
-    ...(input.replyTo.length > 0
-      ? [`Reply-To: ${input.replyTo.map((value) => header('Reply-To', value)).join(', ')}`]
+    ...(mail.replyTo.length > 0
+      ? [`Reply-To: ${mail.replyTo.map((value) => header('Reply-To', value)).join(', ')}`]
       : []),
-    `Subject: ${encodeSubject(input.subject)}`,
+    ...mail.headers.map((extra) => `${headerName(extra.name)}: ${header(extra.name, extra.value)}`),
+    `Subject: ${encodeSubject(mail.subject)}`,
     `Date: ${new Date().toUTCString().replace('GMT', '+0000')}`,
     `Message-ID: <${randomUUID()}@maildev>`,
     'MIME-Version: 1.0',
   ]
 
-  if (input.text !== undefined && input.html !== undefined) {
+  if (mail.text !== undefined && mail.html !== undefined) {
     const boundary = `maildev-${randomUUID()}`
     return [
       ...headers,
@@ -279,12 +443,12 @@ function composeMessage(input: ComposeMessageInput): string {
       'Content-Type: text/plain; charset=UTF-8',
       'Content-Transfer-Encoding: base64',
       '',
-      base64Body(input.text),
+      base64Body(mail.text),
       `--${boundary}`,
       'Content-Type: text/html; charset=UTF-8',
       'Content-Transfer-Encoding: base64',
       '',
-      base64Body(input.html),
+      base64Body(mail.html),
       `--${boundary}--`,
       '',
     ].join('\r\n')
@@ -292,27 +456,27 @@ function composeMessage(input: ComposeMessageInput): string {
 
   return [
     ...headers,
-    `Content-Type: ${input.html !== undefined ? 'text/html' : 'text/plain'}; charset=UTF-8`,
+    `Content-Type: ${mail.html !== undefined ? 'text/html' : 'text/plain'}; charset=UTF-8`,
     'Content-Transfer-Encoding: base64',
     '',
-    base64Body(input.html ?? input.text ?? ''),
+    base64Body(mail.html ?? mail.text ?? ''),
     '',
   ].join('\r\n')
 }
 
 /**
- * Read a value that must be present
+ * Parse a JSON request body, which the default Fastify parser has already
+ * decoded but not validated
  */
-function required(params: URLSearchParams, name: string): string {
-  const value = params.get(name)
-  if (value === null || value === '') {
-    throw new SESRequestError('InvalidParameterValue', `Missing required parameter: ${name}`)
+function parseJSONBody(body: unknown): SESv2SendEmailRequest {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new SESError('BadRequestException', 'Request body must be a JSON object')
   }
-  return value
+  return body as SESv2SendEmailRequest
 }
 
 /**
- * Read a `prefix.member.N` list, in order
+ * Read a v1 `prefix.member.N` list, in order
  */
 function members(params: URLSearchParams, prefix: string): string[] {
   const values: string[] = []
@@ -329,16 +493,105 @@ function members(params: URLSearchParams, prefix: string): string[] {
 }
 
 /**
+ * Read a v2 JSON string list
+ */
+function stringList(value: unknown, name: string): string[] {
+  if (value === undefined || value === null) {
+    return []
+  }
+
+  if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string')) {
+    throw new SESError('BadRequestException', `${name} must be an array of strings`)
+  }
+
+  return value as string[]
+}
+
+/**
+ * Read a v2 `Content.Simple.Headers` list
+ */
+function v2Headers(value: unknown): Array<{ name: string; value: string }> {
+  if (value === undefined || value === null) {
+    return []
+  }
+
+  if (!Array.isArray(value)) {
+    throw new SESError('BadRequestException', 'Content.Simple.Headers must be an array')
+  }
+
+  return value.map((entry) => {
+    const headerEntry = entry as { Name?: unknown; Value?: unknown }
+    return {
+      name: required(optionalString(headerEntry?.Name, 'Headers.Name'), 'Headers.Name'),
+      value: required(optionalString(headerEntry?.Value, 'Headers.Value'), 'Headers.Value'),
+    }
+  })
+}
+
+/**
+ * Read an optional string, rejecting values of the wrong type
+ */
+function optionalString(value: unknown, name: string): string | undefined {
+  if (value === undefined || value === null) {
+    return undefined
+  }
+
+  if (typeof value !== 'string') {
+    throw new SESError('BadRequestException', `${name} must be a string`)
+  }
+
+  return value
+}
+
+/**
+ * Read a value that must be present
+ */
+function required(value: string | null | undefined, name: string): string {
+  if (value === null || value === undefined || value === '') {
+    throw new SESError('InvalidParameterValue', `Missing required parameter: ${name}`)
+  }
+  return value
+}
+
+/**
+ * Decode a base64 payload, rejecting anything that isn't base64
+ */
+function decodeBase64(value: string): Buffer {
+  const encoded = value.replace(/\s+/g, '')
+
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) {
+    throw new SESError('InvalidParameterValue', 'Raw message data must be base64 encoded')
+  }
+
+  const buffer = Buffer.from(encoded, 'base64')
+  if (buffer.length === 0) {
+    throw new SESError('InvalidParameterValue', 'Raw message data is empty')
+  }
+
+  return buffer
+}
+
+/**
  * Reduce `Name <address@example.com>` to the bare address an envelope needs
  */
 function envelopeAddress(value: string): string {
   const address = (/<([^>]+)>/.exec(value)?.[1] ?? value).trim()
 
   if (!address.includes('@')) {
-    throw new SESRequestError('InvalidParameterValue', `Invalid email address: ${value}`)
+    throw new SESError('InvalidParameterValue', `Invalid email address: ${value}`)
   }
 
   return address
+}
+
+/**
+ * Reject a header name carrying line breaks or separators
+ */
+function headerName(name: string): string {
+  if (!/^[A-Za-z0-9-]+$/.test(name)) {
+    throw new SESError('InvalidParameterValue', `Invalid header name: ${name}`)
+  }
+  return name
 }
 
 /**
@@ -347,7 +600,7 @@ function envelopeAddress(value: string): string {
  */
 function header(name: string, value: string): string {
   if (/[\r\n]/.test(value)) {
-    throw new SESRequestError('InvalidParameterValue', `${name} must not contain line breaks`)
+    throw new SESError('InvalidParameterValue', `${name} must not contain line breaks`)
   }
   return value
 }
@@ -372,6 +625,13 @@ function base64Body(value: string): string {
 }
 
 /**
+ * Whether a request is aimed at the SES v2 routes, which use JSON errors
+ */
+function isV2Request(request: FastifyRequest): boolean {
+  return request.url.includes('/ses/v2/')
+}
+
+/**
  * Set the request ID headers the AWS SDKs read
  */
 function setSESHeaders(reply: FastifyReply, requestId: string): void {
@@ -380,9 +640,9 @@ function setSESHeaders(reply: FastifyReply, requestId: string): void {
 }
 
 /**
- * Successful `<Action>Response` document
+ * Successful SES v1 `<Action>Response` document
  */
-function successResponse(action: string, messageId: string, requestId: string): string {
+function xmlSuccess(action: string, messageId: string, requestId: string): string {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <${action}Response xmlns="${SES_NAMESPACE}">
   <${action}Result>
@@ -395,9 +655,9 @@ function successResponse(action: string, messageId: string, requestId: string): 
 }
 
 /**
- * `<ErrorResponse>` document
+ * SES v1 `<ErrorResponse>` document
  */
-function errorResponse(code: string, message: string, requestId: string): string {
+function xmlError(code: string, message: string, requestId: string): string {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <ErrorResponse xmlns="${SES_NAMESPACE}">
   <Error>
@@ -407,6 +667,32 @@ function errorResponse(code: string, message: string, requestId: string): string
   </Error>
   <RequestId>${escapeXml(requestId)}</RequestId>
 </ErrorResponse>`
+}
+
+/**
+ * SES v2 JSON error
+ *
+ * The v2 protocol carries the error code in `x-amzn-errortype` and the message
+ * in the body; the SDKs prefer modelled codes such as `BadRequestException`.
+ */
+function v2Error(statusCode: number, message: string, reply: FastifyReply): { message: string } {
+  reply.header('x-amzn-errortype', statusCode >= 500 ? 'InternalFailure' : 'BadRequestException')
+  return { message }
+}
+
+/**
+ * Normalize anything thrown by a handler into an SESError
+ */
+function toSESError(error: unknown): SESError {
+  if (error instanceof SESError) {
+    return error
+  }
+
+  return new SESError(
+    'InternalFailure',
+    error instanceof Error ? error.message : 'Unknown error',
+    500
+  )
 }
 
 /**

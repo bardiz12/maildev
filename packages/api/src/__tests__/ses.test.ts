@@ -31,13 +31,23 @@ describe('SES API emulation', () => {
     await rm(mailDir, { recursive: true, force: true })
   })
 
-  /** POST a form-encoded SES request to the endpoint root */
-  function send(params: Record<string, string>) {
+  /** POST a form-encoded SES v1 request to the SES mount point */
+  function sendV1(params: Record<string, string>) {
     return api.server.inject({
       method: 'POST',
-      url: '/',
+      url: '/ses/',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       payload: new URLSearchParams(params).toString(),
+    })
+  }
+
+  /** POST a JSON SES v2 `SendEmail` request */
+  function sendV2(body: unknown) {
+    return api.server.inject({
+      method: 'POST',
+      url: '/ses/v2/email/outbound-emails',
+      headers: { 'content-type': 'application/json' },
+      payload: JSON.stringify(body),
     })
   }
 
@@ -46,9 +56,9 @@ describe('SES API emulation', () => {
     return storage.getAll()
   }
 
-  describe('SendEmail', () => {
+  describe('SES v1 SendEmail', () => {
     it('stores a text message and returns the SES XML response', async () => {
-      const response = await send({
+      const response = await sendV1({
         Action: 'SendEmail',
         Version: '2010-12-01',
         Source: 'Sender <sender@example.com>',
@@ -76,7 +86,7 @@ describe('SES API emulation', () => {
     })
 
     it('composes multipart/alternative when both bodies are given', async () => {
-      const response = await send({
+      const response = await sendV1({
         Action: 'SendEmail',
         Source: 'sender@example.com',
         'Destination.ToAddresses.member.1': 'to@example.com',
@@ -95,7 +105,7 @@ describe('SES API emulation', () => {
     })
 
     it('records envelope-only recipients as BCC', async () => {
-      const response = await send({
+      const response = await sendV1({
         Action: 'SendEmail',
         Source: 'sender@example.com',
         'Destination.ToAddresses.member.1': 'to@example.com',
@@ -112,7 +122,7 @@ describe('SES API emulation', () => {
     })
 
     it('rejects requests without a sender', async () => {
-      const response = await send({
+      const response = await sendV1({
         Action: 'SendEmail',
         'Destination.ToAddresses.member.1': 'to@example.com',
         'Message.Subject.Data': 'No sender',
@@ -125,7 +135,7 @@ describe('SES API emulation', () => {
     })
 
     it('rejects requests without recipients', async () => {
-      const response = await send({
+      const response = await sendV1({
         Action: 'SendEmail',
         Source: 'sender@example.com',
         'Message.Subject.Data': 'No recipient',
@@ -137,7 +147,7 @@ describe('SES API emulation', () => {
     })
 
     it('rejects requests without a body', async () => {
-      const response = await send({
+      const response = await sendV1({
         Action: 'SendEmail',
         Source: 'sender@example.com',
         'Destination.ToAddresses.member.1': 'to@example.com',
@@ -149,7 +159,7 @@ describe('SES API emulation', () => {
     })
 
     it('keeps non-ASCII subjects intact', async () => {
-      const response = await send({
+      const response = await sendV1({
         Action: 'SendEmail',
         Source: 'sender@example.com',
         'Destination.ToAddresses.member.1': 'to@example.com',
@@ -162,7 +172,7 @@ describe('SES API emulation', () => {
     })
   })
 
-  describe('SendRawEmail', () => {
+  describe('SES v1 SendRawEmail', () => {
     const rawMessage = [
       'From: raw@example.com',
       'To: to@example.com',
@@ -175,7 +185,7 @@ describe('SES API emulation', () => {
     ].join('\r\n')
 
     it('stores a base64 raw message', async () => {
-      const response = await send({
+      const response = await sendV1({
         Action: 'SendRawEmail',
         Source: 'raw@example.com',
         'Destinations.member.1': 'to@example.com',
@@ -193,7 +203,7 @@ describe('SES API emulation', () => {
     })
 
     it('falls back to the message headers for sender and recipients', async () => {
-      const response = await send({
+      const response = await sendV1({
         Action: 'SendRawEmail',
         'RawMessage.Data': Buffer.from(rawMessage).toString('base64'),
       })
@@ -210,7 +220,7 @@ describe('SES API emulation', () => {
         '\r\n'
       )
 
-      const response = await send({
+      const response = await sendV1({
         Action: 'SendRawEmail',
         'RawMessage.Data': Buffer.from(orphan).toString('base64'),
       })
@@ -220,7 +230,7 @@ describe('SES API emulation', () => {
     })
 
     it('rejects data that is not base64', async () => {
-      const response = await send({
+      const response = await sendV1({
         Action: 'SendRawEmail',
         'Destinations.member.1': 'to@example.com',
         'RawMessage.Data': 'not base64!!',
@@ -231,7 +241,7 @@ describe('SES API emulation', () => {
     })
 
     it('preserves the raw message byte for byte in the stored .eml', async () => {
-      await send({
+      await sendV1({
         Action: 'SendRawEmail',
         'Destinations.member.1': 'to@example.com',
         'RawMessage.Data': Buffer.from(rawMessage).toString('base64'),
@@ -249,9 +259,161 @@ describe('SES API emulation', () => {
     })
   })
 
+  describe('SES v2 SendEmail', () => {
+    function simple(overrides: Record<string, unknown> = {}) {
+      return {
+        FromEmailAddress: 'v2@example.com',
+        Destination: { ToAddresses: ['to@example.com'] },
+        Content: {
+          Simple: {
+            Subject: { Data: 'Hello from SES v2' },
+            Body: { Text: { Data: 'v2 text body' } },
+          },
+        },
+        ...overrides,
+      }
+    }
+
+    it('stores a simple message and returns JSON', async () => {
+      const response = await sendV2(simple())
+
+      expect(response.statusCode).toBe(200)
+      expect(response.headers['content-type']).toContain('application/json')
+      expect(response.json()).toEqual({ MessageId: expect.any(String) })
+      expect(response.headers['x-amzn-requestid']).toBeTruthy()
+
+      const emails = await storedEmails()
+      expect(emails).toHaveLength(1)
+      expect(emails[0]!.subject).toBe('Hello from SES v2')
+      expect(emails[0]!.from?.[0]?.address).toBe('v2@example.com')
+      expect(emails[0]!.text?.trim()).toBe('v2 text body')
+    })
+
+    it('composes HTML, CC, BCC and extra headers', async () => {
+      const response = await sendV2(
+        simple({
+          Destination: {
+            ToAddresses: ['to@example.com'],
+            CcAddresses: ['cc@example.com'],
+            BccAddresses: ['bcc@example.com'],
+          },
+          ReplyToAddresses: ['reply@example.com'],
+          Content: {
+            Simple: {
+              Subject: { Data: 'Full v2 message' },
+              Body: {
+                Text: { Data: 'plain' },
+                Html: { Data: '<p>html</p>' },
+              },
+              Headers: [{ Name: 'List-Unsubscribe', Value: '<mailto:unsub@example.com>' }],
+            },
+          },
+        })
+      )
+
+      expect(response.statusCode).toBe(200)
+
+      const email = (await storedEmails())[0]!
+      expect(email.text?.trim()).toBe('plain')
+      expect(email.html).toContain('html')
+      expect(email.cc?.[0]?.address).toBe('cc@example.com')
+      expect(email.calculatedBcc?.map((address) => address.address)).toContain('bcc@example.com')
+
+      // mailparser folds List-* headers into a structured `list` value, so
+      // check the header on the stored source instead.
+      const chunks: Buffer[] = []
+      for await (const chunk of await smtp.getRawEmail(email.id)) {
+        chunks.push(Buffer.from(chunk as Buffer))
+      }
+      expect(Buffer.concat(chunks).toString()).toContain(
+        'List-Unsubscribe: <mailto:unsub@example.com>'
+      )
+    })
+
+    it('stores a raw message', async () => {
+      const raw = [
+        'From: raw-v2@example.com',
+        'To: to@example.com',
+        'Subject: Raw v2',
+        '',
+        'raw v2 body',
+        '',
+      ].join('\r\n')
+
+      const response = await sendV2({
+        FromEmailAddress: 'raw-v2@example.com',
+        Destination: { ToAddresses: ['to@example.com'] },
+        Content: { Raw: { Data: Buffer.from(raw).toString('base64') } },
+      })
+
+      expect(response.statusCode).toBe(200)
+
+      const email = (await storedEmails())[0]!
+      expect(email.subject).toBe('Raw v2')
+      expect(email.text?.trim()).toBe('raw v2 body')
+      expect(email.from?.[0]?.address).toBe('raw-v2@example.com')
+    })
+
+    it('derives the raw envelope from the headers when Destination is absent', async () => {
+      const raw = [
+        'From: raw-v2@example.com',
+        'To: rawto@example.com',
+        'Subject: Raw v2 no destination',
+        '',
+        'body',
+        '',
+      ].join('\r\n')
+
+      const response = await sendV2({
+        Content: { Raw: { Data: Buffer.from(raw).toString('base64') } },
+      })
+
+      expect(response.statusCode).toBe(200)
+
+      const email = (await storedEmails())[0]!
+      expect(email.envelope.from.address).toBe('raw-v2@example.com')
+      expect(email.envelope.to[0]?.address).toBe('rawto@example.com')
+    })
+
+    it('rejects templates in the v2 error format', async () => {
+      const response = await sendV2(simple({ Content: { Template: { TemplateName: 'welcome' } } }))
+
+      expect(response.statusCode).toBe(400)
+      expect(response.headers['x-amzn-errortype']).toBe('BadRequestException')
+      expect(response.json().message).toContain('Template')
+    })
+
+    it('rejects a non-object body', async () => {
+      const response = await api.server.inject({
+        method: 'POST',
+        url: '/ses/v2/email/outbound-emails',
+        headers: { 'content-type': 'application/json' },
+        payload: '"not an object"',
+      })
+
+      expect(response.statusCode).toBe(400)
+      expect(response.json().message).toContain('JSON object')
+    })
+
+    it('rejects requests without a sender', async () => {
+      const response = await sendV2(simple({ FromEmailAddress: undefined }))
+
+      expect(response.statusCode).toBe(400)
+      expect(response.headers['x-amzn-errortype']).toBe('BadRequestException')
+      expect(response.json().message).toContain('FromEmailAddress')
+    })
+
+    it('rejects requests without recipients', async () => {
+      const response = await sendV2(simple({ Destination: { ToAddresses: [] } }))
+
+      expect(response.statusCode).toBe(400)
+      expect(response.json().message).toContain('recipient')
+    })
+  })
+
   describe('protocol handling', () => {
-    it('reports unsupported actions as an SES error', async () => {
-      const response = await send({
+    it('reports unsupported v1 actions as an SES XML error', async () => {
+      const response = await sendV1({
         Action: 'CreateConfigurationSet',
         ConfigurationSetName: 'test',
       })
@@ -261,11 +423,53 @@ describe('SES API emulation', () => {
       expect(response.body).toContain('<ErrorResponse')
     })
 
-    it('reports a missing action as an SES error', async () => {
-      const response = await send({ Version: '2010-12-01' })
+    it('reports a missing v1 action as an SES error', async () => {
+      const response = await sendV1({ Version: '2010-12-01' })
 
       expect(response.statusCode).toBe(400)
       expect(response.body).toContain('<Code>InvalidAction</Code>')
+    })
+
+    it('answers unsupported v2 operations in JSON', async () => {
+      const response = await api.server.inject({
+        method: 'POST',
+        url: '/ses/v2/email/templates',
+        headers: { 'content-type': 'application/json' },
+        payload: '{}',
+      })
+
+      expect(response.statusCode).toBe(400)
+      expect(response.headers['x-amzn-errortype']).toBe('BadRequestException')
+      expect(response.json().message).toContain('not implemented')
+    })
+
+    it('answers unsupported paths under the SES mount point', async () => {
+      const response = await api.server.inject({
+        method: 'GET',
+        url: '/ses/whatever',
+      })
+
+      expect(response.statusCode).toBe(400)
+      expect(response.body).toContain('<Code>InvalidAction</Code>')
+    })
+
+    it('accepts both /ses and /ses/ for the v1 endpoint', async () => {
+      for (const url of ['/ses', '/ses/']) {
+        const response = await api.server.inject({
+          method: 'POST',
+          url,
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          payload: new URLSearchParams({
+            Action: 'SendEmail',
+            Source: 'sender@example.com',
+            'Destination.ToAddresses.member.1': 'to@example.com',
+            'Message.Subject.Data': `Trailing slash ${url}`,
+            'Message.Body.Text.Data': 'body',
+          }).toString(),
+        })
+
+        expect(response.statusCode).toBe(200)
+      }
     })
 
     it('answers with an SES error when the API runs without an SMTP server', async () => {
@@ -277,7 +481,7 @@ describe('SES API emulation', () => {
       try {
         const response = await noSMTP.server.inject({
           method: 'POST',
-          url: '/',
+          url: '/ses/',
           headers: { 'content-type': 'application/x-www-form-urlencoded' },
           payload: new URLSearchParams({
             Action: 'SendEmail',
@@ -303,19 +507,22 @@ describe('SES API emulation', () => {
       try {
         const response = await based.server.inject({
           method: 'POST',
-          url: '/maildev/',
-          headers: { 'content-type': 'application/x-www-form-urlencoded' },
-          payload: new URLSearchParams({
-            Action: 'SendEmail',
-            Source: 'sender@example.com',
-            'Destination.ToAddresses.member.1': 'to@example.com',
-            'Message.Subject.Data': 'Base path',
-            'Message.Body.Text.Data': 'body',
-          }).toString(),
+          url: '/maildev/ses/v2/email/outbound-emails',
+          headers: { 'content-type': 'application/json' },
+          payload: JSON.stringify({
+            FromEmailAddress: 'sender@example.com',
+            Destination: { ToAddresses: ['to@example.com'] },
+            Content: {
+              Simple: {
+                Subject: { Data: 'Base path' },
+                Body: { Text: { Data: 'body' } },
+              },
+            },
+          }),
         })
 
         expect(response.statusCode).toBe(200)
-        expect(response.body).toContain('<SendEmailResponse')
+        expect(response.json()).toEqual({ MessageId: expect.any(String) })
       } finally {
         await based.stop()
       }

@@ -1,18 +1,22 @@
 # Amazon SES API
 
 MailDev accepts mail over SMTP, but applications built against the Amazon SES
-SDKs send over HTTPS. MailDev emulates the two SES send actions, so those
-applications can point at MailDev instead of AWS while developing.
+SDKs send over HTTPS. MailDev emulates the SES send operations in both API
+versions, so those applications can point at MailDev instead of AWS while
+developing.
 
-Supported actions:
+| Endpoint                             | API version | Purpose                       |
+| ------------------------------------ | ----------- | ----------------------------- |
+| `POST /ses` (and `POST /ses/`)       | SES v1      | Query protocol (`Action=...`) |
+| `POST /ses/v2/email/outbound-emails` | SES v2      | REST/JSON `SendEmail`         |
 
-| Action         | Purpose                                              |
-| -------------- | ---------------------------------------------------- |
-| `SendEmail`    | Send a structured message (subject + text/HTML body) |
-| `SendRawEmail` | Send a pre-built RFC 822 message (base64)            |
+Both accept a structured message (`SendEmail`) or a pre-built RFC 822 message
+(`SendRawEmail` / `Content.Raw`).
 
-Everything else — configuration sets, templates, identity verification,
-receiving — is not implemented and returns an SES `InvalidAction` error.
+Everything is mounted under `/ses` (or `<basePath>/ses` when MailDev runs under
+a base path), so a single endpoint value configures the SDK. Unsupported
+operations — configuration sets, templates, identity verification, receiving —
+answer with the API version's error format instead of a generic 404.
 
 Messages go through the same parse, attachment and storage path as mail
 received over SMTP, so they appear in the inbox and web UI like any other
@@ -20,16 +24,16 @@ email. The `MessageId` in the response is the MailDev email ID.
 
 ## Pointing an SDK at MailDev
 
-Use MailDev's web port as the endpoint. Credentials are ignored, but the SDKs
-still require some, so any placeholder works.
+Use MailDev's web port plus `/ses` as the endpoint. Credentials are ignored,
+but the SDKs still require some, so any placeholder works.
 
-### Node.js (`@aws-sdk/client-ses`)
+### SES v1 (`@aws-sdk/client-ses`)
 
 ```js
 import { SESClient, SendEmailCommand } from '@aws-sdk/client-ses'
 
 const ses = new SESClient({
-  endpoint: 'http://localhost:1080',
+  endpoint: 'http://localhost:1080/ses',
   region: 'us-east-1',
   credentials: { accessKeyId: 'maildev', secretAccessKey: 'maildev' },
 })
@@ -46,35 +50,75 @@ await ses.send(
 )
 ```
 
+### SES v2 (`@aws-sdk/client-sesv2`)
+
+```js
+import { SESv2Client, SendEmailCommand } from '@aws-sdk/client-sesv2'
+
+const ses = new SESv2Client({
+  endpoint: 'http://localhost:1080/ses',
+  region: 'us-east-1',
+  credentials: { accessKeyId: 'maildev', secretAccessKey: 'maildev' },
+})
+
+await ses.send(
+  new SendEmailCommand({
+    FromEmailAddress: 'sender@example.com',
+    Destination: { ToAddresses: ['to@example.com'] },
+    Content: {
+      Simple: {
+        Subject: { Data: 'Hello from SES v2' },
+        Body: { Text: { Data: 'This lands in MailDev' } },
+      },
+    },
+  })
+)
+```
+
 ### Raw messages
 
 ```js
-import { SendRawEmailCommand } from '@aws-sdk/client-ses'
-
+// SES v1
 await ses.send(
   new SendRawEmailCommand({
     Destinations: ['to@example.com'],
     RawMessage: { Data: Buffer.from(rawMimeMessage) },
   })
 )
-```
 
-The AWS SDKs post to the endpoint root, so the route lives at `/` (or
-`<basePath>/` when MailDev runs under a base path). It is not under `/api`.
+// SES v2
+await ses.send(
+  new SendEmailCommand({
+    FromEmailAddress: 'sender@example.com',
+    Destination: { ToAddresses: ['to@example.com'] },
+    Content: { Raw: { Data: Buffer.from(rawMimeMessage) } },
+  })
+)
+```
 
 ### AWS CLI
 
-`aws ses` (SES v1) works as-is. `--no-sign-request` avoids needing credentials
-at all, since MailDev ignores authentication:
+`--no-sign-request` avoids needing credentials at all, since MailDev ignores
+authentication.
 
 ```bash
+# SES v1
 aws ses send-email \
   --region us-east-1 \
-  --endpoint-url http://localhost:1080 \
+  --endpoint-url http://localhost:1080/ses \
   --no-sign-request \
   --from 'Sender <sender@example.com>' \
   --destination '{"ToAddresses":["to@example.com"],"CcAddresses":["cc@example.com"],"BccAddresses":["bcc@example.com"]}' \
   --message '{"Subject":{"Data":"Hello from aws-cli"},"Body":{"Text":{"Data":"Text body"},"Html":{"Data":"<p>HTML body</p>"}}}'
+
+# SES v2
+aws sesv2 send-email \
+  --region us-east-1 \
+  --endpoint-url http://localhost:1080/ses \
+  --no-sign-request \
+  --from-email-address 'Sender <sender@example.com>' \
+  --destination '{"ToAddresses":["to@example.com"],"BccAddresses":["bcc@example.com"]}' \
+  --content '{"Simple":{"Subject":{"Data":"Hello from aws-cli"},"Body":{"Text":{"Data":"Text body"},"Html":{"Data":"<p>HTML body</p>"}}}}'
 ```
 
 Expected output:
@@ -85,18 +129,31 @@ Expected output:
 }
 ```
 
-For a raw message, base64 it into the JSON the CLI expects and send it:
+For a raw message, base64 it into the JSON the CLI expects:
 
 ```bash
+# SES v1
 python3 -c 'import base64,json,sys;print(json.dumps({"Data": base64.b64encode(open(sys.argv[1],"rb").read()).decode()}))' \
   message.eml > raw-message.json
 
 aws ses send-raw-email \
   --region us-east-1 \
-  --endpoint-url http://localhost:1080 \
+  --endpoint-url http://localhost:1080/ses \
   --no-sign-request \
   --destinations to@example.com \
   --raw-message file://raw-message.json
+
+# SES v2
+python3 -c 'import base64,json,sys;print(json.dumps({"Raw":{"Data": base64.b64encode(open(sys.argv[1],"rb").read()).decode()}}))' \
+  message.eml > raw-content.json
+
+aws sesv2 send-email \
+  --region us-east-1 \
+  --endpoint-url http://localhost:1080/ses \
+  --no-sign-request \
+  --from-email-address sender@example.com \
+  --destination '{"ToAddresses":["to@example.com"]}' \
+  --content file://raw-content.json
 ```
 
 `file://` is resolved relative to the current directory; on Windows use
@@ -113,13 +170,11 @@ curl -s 'http://localhost:1080/api/email/summary?limit=5' \
 
 Or open <http://localhost:1080>.
 
-`aws sesv2` uses the SES v2 REST API (`/v2/email/outbound-emails`), which
-MailDev does not implement yet — its requests fail with a 404. Use `aws ses`
-and the SDKs listed above.
-
 ## Parameters
 
-The subset of SES request parameters that MailDev reads:
+The subset of SES request parameters that MailDev reads.
+
+### SES v1
 
 `SendEmail`
 
@@ -137,21 +192,43 @@ The subset of SES request parameters that MailDev reads:
   and `Bcc` headers)
 - `Source` (optional; falls back to the message's `From` header)
 
-When both a text and an HTML body are provided, `SendEmail` composes a
-`multipart/alternative` message. `SendRawEmail` stores the message byte for
-byte, so the `.eml` matches exactly what the application sent.
+### SES v2
+
+`SendEmail` with `Content.Simple`
+
+- `FromEmailAddress` (required)
+- `Destination.ToAddresses`, `Destination.CcAddresses`,
+  `Destination.BccAddresses` (at least one recipient total)
+- `Content.Simple.Subject.Data` (required)
+- `Content.Simple.Body.Text.Data` and/or `Content.Simple.Body.Html.Data` (at
+  least one)
+- `Content.Simple.Headers` (optional; e.g. `List-Unsubscribe`)
+- `ReplyToAddresses` (optional)
+
+`SendEmail` with `Content.Raw`
+
+- `Content.Raw.Data` (required) — base64 encoded RFC 822 message
+- `Destination.*` (optional; falls back to the message's headers)
+- `FromEmailAddress` (optional; falls back to the message's `From` header)
+
+When both a text and an HTML body are provided, the message is composed as
+`multipart/alternative`. Raw messages are stored byte for byte, so the `.eml`
+matches exactly what the application sent.
 
 ## Errors
 
-Failures return the SES XML `<ErrorResponse>` with a 4xx/5xx status, for
-example `<Code>InvalidParameterValue</Code>` for a missing sender or
-recipient. When MailDev runs in storage-only mode (no SMTP server), the
-endpoint answers `503` with `<Code>ServiceUnavailable</Code>`.
+- **SES v1** returns the `<ErrorResponse>` XML document with a 4xx/5xx status,
+  e.g. `<Code>InvalidParameterValue</Code>` for a missing sender or recipient.
+- **SES v2** returns JSON with the code in the `x-amzn-errortype` header, e.g.
+  `BadRequestException` with `{"message": "..."}`.
+
+When MailDev runs in storage-only mode (no SMTP server), the endpoints answer
+`503` instead of storing anything.
 
 ## Not supported
 
-- SES v2 (`@aws-sdk/client-sesv2`, `/v2/email/outbound-emails`)
 - Configuration sets
-- Templates
+- Templates (`Content.Template`)
+- Bulk sending (`SendBulkEmail`)
 - Identity / DKIM / address verification
 - Receiving mail through SES
