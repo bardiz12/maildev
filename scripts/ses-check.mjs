@@ -1,0 +1,261 @@
+#!/usr/bin/env node
+/**
+ * MailDev - ses-check.mjs -- end-to-end check of the SES emulation
+ *
+ * Sends messages through the real AWS SDKs (SES v1 and SES v2) to a running
+ * MailDev, then verifies that each one landed in the inbox via the REST API.
+ *
+ *   node scripts/ses-check.mjs
+ *   node scripts/ses-check.mjs http://localhost:12080/ses
+ *   MAILDEV_SES_ENDPOINT=http://localhost:12080/ses node scripts/ses-check.mjs
+ *
+ * Exit code is non-zero when any check fails, so it can also run in CI.
+ */
+import {
+  SESClient,
+  SendEmailCommand as SendEmailV1Command,
+  SendRawEmailCommand as SendRawEmailV1Command,
+} from '@aws-sdk/client-ses'
+import { SESv2Client, SendEmailCommand as SendEmailV2Command } from '@aws-sdk/client-sesv2'
+
+const ENDPOINT = (
+  process.env.MAILDEV_SES_ENDPOINT ??
+  process.argv[2] ??
+  'http://localhost:1080/ses'
+).replace(/\/+$/, '')
+
+// The REST API lives at the same origin, without the /ses mount point.
+const API_URL = ENDPOINT.replace(/\/ses$/, '')
+const REGION = 'us-east-1'
+// MailDev ignores authentication, but the SDKs insist on some credentials.
+const credentials = {
+  accessKeyId: process.env.AWS_ACCESS_KEY_ID ?? 'maildev',
+  secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY ?? 'maildev',
+}
+const clientOptions = { region: REGION, endpoint: ENDPOINT, credentials }
+
+const ses = new SESClient(clientOptions)
+const sesv2 = new SESv2Client(clientOptions)
+
+const FROM = 'ses-check@example.com'
+const TO = 'inbox@example.com'
+const runId = Date.now().toString(36)
+const subject = (label) => `[ses-check ${runId}] ${label}`
+
+const results = []
+
+function pass(name, detail) {
+  results.push({ ok: true, name, detail })
+  console.log(`  \u2713 ${name}${detail ? ` \u2014 ${detail}` : ''}`)
+}
+
+function fail(name, error) {
+  const message = error instanceof Error ? error.message : String(error)
+  results.push({ ok: false, name, detail: message })
+  console.log(`  \u2717 ${name} \u2014 ${message}`)
+}
+
+/** Run a send, require a MessageId, and return it */
+async function send(name, fn) {
+  try {
+    const response = await fn()
+    const id = response.MessageId
+    if (!id) throw new Error(`no MessageId in response: ${JSON.stringify(response)}`)
+    pass(name, `MessageId=${id}`)
+    return id
+  } catch (error) {
+    fail(name, error)
+    return undefined
+  }
+}
+
+/** Run a send that must be rejected with the given SES error code */
+async function expectError(name, expectedName, fn) {
+  try {
+    await fn()
+    fail(name, new Error(`expected ${expectedName}, but the request succeeded`))
+  } catch (error) {
+    const actual = error?.name ?? error?.Code ?? 'UnknownError'
+    if (actual === expectedName) {
+      pass(name, actual)
+    } else {
+      fail(name, new Error(`expected ${expectedName}, got ${actual}: ${error?.message}`))
+    }
+  }
+}
+
+function rawMime(id, subjectLine) {
+  return [
+    `From: ${FROM}`,
+    `To: ${TO}`,
+    `Subject: ${subjectLine}`,
+    `Date: ${new Date().toUTCString()}`,
+    `Message-ID: <${id}@example.com>`,
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset=UTF-8',
+    'Content-Transfer-Encoding: 8bit',
+    '',
+    'Raw MIME body sent through the SES emulation.',
+    '',
+  ].join('\r\n')
+}
+
+async function api(path) {
+  const response = await fetch(`${API_URL}${path}`)
+  if (!response.ok) {
+    throw new Error(`GET ${path} returned ${response.status}`)
+  }
+  return response.json()
+}
+
+/** Verify a MessageId resolves to a stored email with the expected subject */
+async function verifyStored(label, id) {
+  const name = `stored: ${label}`
+  if (!id) {
+    fail(name, new Error('skipped, the send did not return a MessageId'))
+    return
+  }
+  try {
+    const email = await api(`/api/email/${id}`)
+    const expected = subject(label)
+    if (email.subject !== expected) {
+      throw new Error(
+        `subject is ${JSON.stringify(email.subject)}, expected ${JSON.stringify(expected)}`
+      )
+    }
+    pass(name, `subject=${JSON.stringify(email.subject)}`)
+  } catch (error) {
+    fail(name, error)
+  }
+}
+
+console.log(`MailDev SES check \u2192 ${ENDPOINT}\n`)
+
+// Fail early with a clear message when nothing is listening, instead of
+// letting the SDKs report confusing protocol errors.
+try {
+  const response = await fetch(`${API_URL}/api/healthz`)
+  if (!response.ok) throw new Error(`HTTP ${response.status}`)
+} catch (error) {
+  console.error(
+    `No MailDev API at ${API_URL} (${error.message}).\n` +
+      'Start it with `pnpm dev`, or point MAILDEV_SES_ENDPOINT at the running instance.'
+  )
+  process.exit(1)
+}
+
+// --- SES v1 --------------------------------------------------------------
+console.log('SES v1 (Query API)')
+const v1SimpleId = await send('SendEmail', () =>
+  ses.send(
+    new SendEmailV1Command({
+      Source: FROM,
+      Destination: { ToAddresses: [TO] },
+      Message: {
+        Subject: { Data: subject('v1-simple') },
+        Body: {
+          Text: { Data: 'Sent with @aws-sdk/client-ses.' },
+          Html: { Data: '<p>Sent with <code>@aws-sdk/client-ses</code>.</p>' },
+        },
+      },
+    })
+  )
+)
+
+const v1RawId = await send('SendRawEmail', () =>
+  ses.send(
+    new SendRawEmailV1Command({
+      Source: FROM,
+      Destinations: [TO],
+      RawMessage: { Data: Buffer.from(rawMime(`v1-${runId}`, subject('v1-raw'))) },
+    })
+  )
+)
+
+await expectError('validation error', 'InvalidParameterValue', () =>
+  ses.send(
+    new SendEmailV1Command({
+      Source: FROM,
+      Destination: { ToAddresses: [TO] },
+      Message: { Subject: { Data: subject('v1-no-body') }, Body: {} },
+    })
+  )
+)
+
+// --- SES v2 --------------------------------------------------------------
+console.log('\nSES v2 (REST JSON API)')
+const v2SimpleId = await send('SendEmail (Simple)', () =>
+  sesv2.send(
+    new SendEmailV2Command({
+      FromEmailAddress: FROM,
+      Destination: { ToAddresses: [TO] },
+      Content: {
+        Simple: {
+          Subject: { Data: subject('v2-simple') },
+          Body: {
+            Text: { Data: 'Sent with @aws-sdk/client-sesv2.' },
+            Html: { Data: '<p>Sent with <code>@aws-sdk/client-sesv2</code>.</p>' },
+          },
+          Headers: [{ Name: 'X-SES-Check', Value: runId }],
+        },
+      },
+    })
+  )
+)
+
+const v2RawId = await send('SendEmail (Raw)', () =>
+  sesv2.send(
+    new SendEmailV2Command({
+      FromEmailAddress: FROM,
+      Destination: { ToAddresses: [TO] },
+      Content: { Raw: { Data: Buffer.from(rawMime(`v2-${runId}`, subject('v2-raw'))) } },
+    })
+  )
+)
+
+await expectError('validation error', 'BadRequestException', () =>
+  sesv2.send(
+    new SendEmailV2Command({
+      FromEmailAddress: FROM,
+      Destination: { ToAddresses: [TO] },
+      Content: { Simple: { Subject: { Data: subject('v2-no-body') }, Body: {} } },
+    })
+  )
+)
+
+// --- MailDev storage -----------------------------------------------------
+console.log('\nMailDev storage')
+await verifyStored('v1-simple', v1SimpleId)
+await verifyStored('v1-raw', v1RawId)
+await verifyStored('v2-simple', v2SimpleId)
+await verifyStored('v2-raw', v2RawId)
+
+if (v2SimpleId) {
+  try {
+    const email = await api(`/api/email/${v2SimpleId}`)
+    const value = email.headers?.['x-ses-check']
+    if (value !== runId) {
+      throw new Error(`x-ses-check is ${JSON.stringify(value)}, expected ${JSON.stringify(runId)}`)
+    }
+    pass('v2 Simple custom header', 'x-ses-check')
+  } catch (error) {
+    fail('v2 Simple custom header', error)
+  }
+}
+
+// --- Summary -------------------------------------------------------------
+const failures = results.filter((result) => !result.ok)
+console.log(
+  `\n${results.length - failures.length}/${results.length} checks passed` +
+    (failures.length ? ` \u2014 ${failures.length} FAILED` : '')
+)
+
+if (!failures.length) {
+  console.log(`Inbox: ${API_URL}/#/email`)
+  process.exit(0)
+}
+
+for (const failure of failures) {
+  console.error(`- ${failure.name}: ${failure.detail}`)
+}
+process.exit(1)

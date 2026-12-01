@@ -170,6 +170,60 @@ curl -s 'http://localhost:1080/api/email/summary?limit=5' \
 
 Or open <http://localhost:1080>.
 
+### AWS profile
+
+To avoid passing `--endpoint-url` on every command, add a profile to
+`~/.aws/config`:
+
+```ini
+[profile maildev]
+region = us-east-1
+output = json
+endpoint_url = http://localhost:1080/ses
+```
+
+and any dummy credentials to `~/.aws/credentials`:
+
+```ini
+[maildev]
+aws_access_key_id = maildev
+aws_secret_access_key = maildev
+```
+
+Then the profile is all a command needs:
+
+```bash
+aws ses send-email \
+  --profile maildev \
+  --from sender@example.com \
+  --to to@example.com \
+  --subject 'Hello from aws-cli' \
+  --text 'Text body'
+
+aws sesv2 send-email \
+  --profile maildev \
+  --from-email-address sender@example.com \
+  --destination '{"ToAddresses":["to@example.com"]}' \
+  --content '{"Simple":{"Subject":{"Data":"Hello from aws-cli"},"Body":{"Text":{"Data":"Text body"}}}}'
+```
+
+`endpoint_url` applies to every service used with that profile, so keep the
+`maildev` profile for MailDev only. When MailDev runs on another port, either
+edit the profile or pass `--endpoint-url` explicitly.
+
+### Verify with the AWS SDKs
+
+`scripts/ses-check.mjs` sends messages through `@aws-sdk/client-ses` and
+`@aws-sdk/client-sesv2`, including raw MIME and both error paths, then checks
+that every message landed in the inbox:
+
+```bash
+pnpm ses:check                                              # http://localhost:1080/ses
+MAILDEV_SES_ENDPOINT=http://localhost:12080/ses pnpm ses:check
+```
+
+The script exits non-zero if any check fails, so it is also usable in CI.
+
 ## Parameters
 
 The subset of SES request parameters that MailDev reads.
