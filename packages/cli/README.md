@@ -142,6 +142,9 @@ await maildev.stop()
 MailDev also has a **REST API**. For more info
 [view the docs](https://github.com/maildev/maildev/blob/main/docs/rest.md).
 
+Applications using the **Amazon SES API** instead of SMTP can point their SES
+client at MailDev — see the [SES docs](https://github.com/maildev/maildev/blob/main/docs/ses.md).
+
 ## AI Agent Integration (MCP)
 
 MailDev includes a Model Context Protocol (MCP) server so AI agents can work with
