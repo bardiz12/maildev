@@ -62,6 +62,61 @@ await ses.send(
 The AWS SDKs post to the endpoint root, so the route lives at `/` (or
 `<basePath>/` when MailDev runs under a base path). It is not under `/api`.
 
+### AWS CLI
+
+`aws ses` (SES v1) works as-is. `--no-sign-request` avoids needing credentials
+at all, since MailDev ignores authentication:
+
+```bash
+aws ses send-email \
+  --region us-east-1 \
+  --endpoint-url http://localhost:1080 \
+  --no-sign-request \
+  --from 'Sender <sender@example.com>' \
+  --destination '{"ToAddresses":["to@example.com"],"CcAddresses":["cc@example.com"],"BccAddresses":["bcc@example.com"]}' \
+  --message '{"Subject":{"Data":"Hello from aws-cli"},"Body":{"Text":{"Data":"Text body"},"Html":{"Data":"<p>HTML body</p>"}}}'
+```
+
+Expected output:
+
+```json
+{
+  "MessageId": "po5rfusp"
+}
+```
+
+For a raw message, base64 it into the JSON the CLI expects and send it:
+
+```bash
+python3 -c 'import base64,json,sys;print(json.dumps({"Data": base64.b64encode(open(sys.argv[1],"rb").read()).decode()}))' \
+  message.eml > raw-message.json
+
+aws ses send-raw-email \
+  --region us-east-1 \
+  --endpoint-url http://localhost:1080 \
+  --no-sign-request \
+  --destinations to@example.com \
+  --raw-message file://raw-message.json
+```
+
+`file://` is resolved relative to the current directory; on Windows use
+`file://C:\path\to\raw-message.json`. If you prefer real-looking credentials,
+set `AWS_ACCESS_KEY_ID=maildev` and `AWS_SECRET_ACCESS_KEY=maildev` instead of
+passing `--no-sign-request`.
+
+Check the inbox afterwards:
+
+```bash
+curl -s 'http://localhost:1080/api/email/summary?limit=5' \
+  | jq '.items[] | {subject, from: .from[0].address}'
+```
+
+Or open <http://localhost:1080>.
+
+`aws sesv2` uses the SES v2 REST API (`/v2/email/outbound-emails`), which
+MailDev does not implement yet — its requests fail with a 404. Use `aws ses`
+and the SDKs listed above.
+
 ## Parameters
 
 The subset of SES request parameters that MailDev reads:
