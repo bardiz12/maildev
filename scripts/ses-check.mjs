@@ -108,6 +108,108 @@ async function api(path) {
   return response.json()
 }
 
+const ATTACHMENT_TEXT = 'hello attachment\n'
+// 1x1 transparent PNG
+const INLINE_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64'
+)
+
+/** Raw MIME message with a downloadable attachment (multipart/mixed) */
+function mimeWithAttachment(subjectLine) {
+  return [
+    `From: ${FROM}`,
+    `To: ${TO}`,
+    `Subject: ${subjectLine}`,
+    `Date: ${new Date().toUTCString()}`,
+    'MIME-Version: 1.0',
+    'Content-Type: multipart/mixed; boundary="SES-CHECK-BOUNDARY"',
+    '',
+    '--SES-CHECK-BOUNDARY',
+    'Content-Type: text/plain; charset=UTF-8',
+    '',
+    'Body with an attachment.',
+    '',
+    '--SES-CHECK-BOUNDARY',
+    'Content-Type: text/plain; charset=UTF-8',
+    'Content-Disposition: attachment; filename="hello.txt"',
+    'Content-Transfer-Encoding: base64',
+    '',
+    Buffer.from(ATTACHMENT_TEXT).toString('base64'),
+    '',
+    '--SES-CHECK-BOUNDARY--',
+    '',
+  ].join('\r\n')
+}
+
+/** Raw MIME message with an inline image referenced from the HTML (multipart/related) */
+function mimeWithInlineImage(subjectLine) {
+  return [
+    `From: ${FROM}`,
+    `To: ${TO}`,
+    `Subject: ${subjectLine}`,
+    `Date: ${new Date().toUTCString()}`,
+    'MIME-Version: 1.0',
+    'Content-Type: multipart/related; boundary="SES-CHECK-BOUNDARY"',
+    '',
+    '--SES-CHECK-BOUNDARY',
+    'Content-Type: text/html; charset=UTF-8',
+    '',
+    '<p>Inline image: <img src="cid:pixel@maildev" alt="pixel"></p>',
+    '',
+    '--SES-CHECK-BOUNDARY',
+    'Content-Type: image/png; name="pixel.png"',
+    'Content-Disposition: inline; filename="pixel.png"',
+    'Content-ID: <pixel@maildev>',
+    'Content-Transfer-Encoding: base64',
+    '',
+    INLINE_PNG.toString('base64'),
+    '',
+    '--SES-CHECK-BOUNDARY--',
+    '',
+  ].join('\r\n')
+}
+
+/** Verify a stored email exposes the expected attachment and serves its bytes */
+async function verifyAttachment(label, id, expectation) {
+  const name = `attachment: ${label}`
+  if (!id) {
+    fail(name, new Error('skipped, the send did not return a MessageId'))
+    return
+  }
+  try {
+    const email = await api(`/api/email/${id}`)
+    const stored = email.attachments?.[0]
+    if (!stored) throw new Error('the stored email has no attachments')
+
+    for (const key of ['filename', 'contentType', 'contentDisposition', 'contentId']) {
+      const expected = expectation[key]
+      if (expected !== undefined && stored[key] !== expected) {
+        throw new Error(
+          `${key} is ${JSON.stringify(stored[key])}, expected ${JSON.stringify(expected)}`
+        )
+      }
+    }
+
+    const response = await fetch(
+      `${API_URL}/api/email/${id}/attachment/${encodeURIComponent(stored.generatedFileName)}`
+    )
+    if (!response.ok) {
+      throw new Error(`attachment download returned ${response.status}`)
+    }
+    const downloaded = Buffer.from(await response.arrayBuffer())
+    if (!downloaded.equals(expectation.bytes)) {
+      throw new Error(
+        `downloaded ${downloaded.length} bytes that do not match the part that was sent`
+      )
+    }
+
+    pass(name, `${stored.filename} ${stored.contentDisposition} ${downloaded.length}B`)
+  } catch (error) {
+    fail(name, error)
+  }
+}
+
 /** Verify a MessageId resolves to a stored email with the expected subject */
 async function verifyStored(label, id) {
   const name = `stored: ${label}`
@@ -172,6 +274,16 @@ const v1RawId = await send('SendRawEmail', () =>
   )
 )
 
+const v1AttachmentId = await send('SendRawEmail (attachment)', () =>
+  ses.send(
+    new SendRawEmailV1Command({
+      Source: FROM,
+      Destinations: [TO],
+      RawMessage: { Data: Buffer.from(mimeWithAttachment(subject('v1-attachment'))) },
+    })
+  )
+)
+
 await expectError('validation error', 'InvalidParameterValue', () =>
   ses.send(
     new SendEmailV1Command({
@@ -213,6 +325,16 @@ const v2RawId = await send('SendEmail (Raw)', () =>
   )
 )
 
+const v2InlineId = await send('SendEmail (Raw, inline image)', () =>
+  sesv2.send(
+    new SendEmailV2Command({
+      FromEmailAddress: FROM,
+      Destination: { ToAddresses: [TO] },
+      Content: { Raw: { Data: Buffer.from(mimeWithInlineImage(subject('v2-inline'))) } },
+    })
+  )
+)
+
 await expectError('validation error', 'BadRequestException', () =>
   sesv2.send(
     new SendEmailV2Command({
@@ -227,8 +349,25 @@ await expectError('validation error', 'BadRequestException', () =>
 console.log('\nMailDev storage')
 await verifyStored('v1-simple', v1SimpleId)
 await verifyStored('v1-raw', v1RawId)
+await verifyStored('v1-attachment', v1AttachmentId)
 await verifyStored('v2-simple', v2SimpleId)
 await verifyStored('v2-raw', v2RawId)
+await verifyStored('v2-inline', v2InlineId)
+
+await verifyAttachment('v1 attachment', v1AttachmentId, {
+  filename: 'hello.txt',
+  contentType: 'text/plain',
+  contentDisposition: 'attachment',
+  bytes: Buffer.from(ATTACHMENT_TEXT),
+})
+
+await verifyAttachment('v2 inline image', v2InlineId, {
+  filename: 'pixel.png',
+  contentType: 'image/png',
+  contentDisposition: 'inline',
+  contentId: 'pixel@maildev',
+  bytes: INLINE_PNG,
+})
 
 if (v2SimpleId) {
   try {

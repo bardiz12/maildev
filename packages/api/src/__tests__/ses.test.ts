@@ -202,6 +202,59 @@ describe('SES API emulation', () => {
       expect(emails[0]!.from?.[0]?.address).toBe('raw@example.com')
     })
 
+    it('stores attachments from a multipart raw message', async () => {
+      const attachment = 'hello attachment\n'
+      const raw = [
+        'From: raw@example.com',
+        'To: to@example.com',
+        'Subject: Raw with attachment',
+        'MIME-Version: 1.0',
+        'Content-Type: multipart/mixed; boundary="SES-BOUNDARY"',
+        '',
+        '--SES-BOUNDARY',
+        'Content-Type: text/plain; charset=UTF-8',
+        '',
+        'Body with an attachment',
+        '',
+        '--SES-BOUNDARY',
+        'Content-Type: text/plain; charset=UTF-8',
+        'Content-Disposition: attachment; filename="hello.txt"',
+        'Content-Transfer-Encoding: base64',
+        '',
+        Buffer.from(attachment).toString('base64'),
+        '',
+        '--SES-BOUNDARY--',
+        '',
+      ].join('\r\n')
+
+      const response = await sendV1({
+        Action: 'SendRawEmail',
+        Source: 'raw@example.com',
+        'Destinations.member.1': 'to@example.com',
+        'RawMessage.Data': Buffer.from(raw).toString('base64'),
+      })
+
+      expect(response.statusCode).toBe(200)
+
+      const email = (await storedEmails())[0]!
+      expect(email.text?.trim()).toBe('Body with an attachment')
+      expect(email.attachments).toHaveLength(1)
+
+      const stored = email.attachments[0]!
+      expect(stored.filename).toBe('hello.txt')
+      expect(stored.contentType).toBe('text/plain')
+      expect(stored.contentDisposition).toBe('attachment')
+
+      // The shared pipeline writes the part to disk; read it back the way the
+      // API's attachment route does.
+      const { stream } = await smtp.getEmailAttachment(email.id, stored.generatedFileName)
+      const chunks: Buffer[] = []
+      for await (const chunk of stream) {
+        chunks.push(Buffer.from(chunk as Buffer))
+      }
+      expect(Buffer.concat(chunks).toString()).toBe(attachment)
+    })
+
     it('falls back to the message headers for sender and recipients', async () => {
       const response = await sendV1({
         Action: 'SendRawEmail',
@@ -352,6 +405,62 @@ describe('SES API emulation', () => {
       expect(email.subject).toBe('Raw v2')
       expect(email.text?.trim()).toBe('raw v2 body')
       expect(email.from?.[0]?.address).toBe('raw-v2@example.com')
+    })
+
+    it('stores inline CID attachments from a multipart raw message', async () => {
+      const png = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+        'base64'
+      )
+      const raw = [
+        'From: raw-v2@example.com',
+        'To: to@example.com',
+        'Subject: Raw v2 inline image',
+        'MIME-Version: 1.0',
+        'Content-Type: multipart/related; boundary="SES-BOUNDARY"',
+        '',
+        '--SES-BOUNDARY',
+        'Content-Type: text/html; charset=UTF-8',
+        '',
+        '<p><img src="cid:pixel@maildev"></p>',
+        '',
+        '--SES-BOUNDARY',
+        'Content-Type: image/png; name="pixel.png"',
+        'Content-Disposition: inline; filename="pixel.png"',
+        'Content-ID: <pixel@maildev>',
+        'Content-Transfer-Encoding: base64',
+        '',
+        png.toString('base64'),
+        '',
+        '--SES-BOUNDARY--',
+        '',
+      ].join('\r\n')
+
+      const response = await sendV2({
+        FromEmailAddress: 'raw-v2@example.com',
+        Destination: { ToAddresses: ['to@example.com'] },
+        Content: { Raw: { Data: Buffer.from(raw).toString('base64') } },
+      })
+
+      expect(response.statusCode).toBe(200)
+
+      const email = (await storedEmails())[0]!
+      // MailDev inlines CID images as data URIs so the HTML renders without a
+      // second request.
+      expect(email.html).toContain('data:image/png;base64,')
+
+      const stored = email.attachments[0]!
+      expect(stored.filename).toBe('pixel.png')
+      expect(stored.contentType).toBe('image/png')
+      expect(stored.contentDisposition).toBe('inline')
+      expect(stored.contentId).toBe('pixel@maildev')
+
+      const { stream } = await smtp.getEmailAttachment(email.id, stored.generatedFileName)
+      const chunks: Buffer[] = []
+      for await (const chunk of stream) {
+        chunks.push(Buffer.from(chunk as Buffer))
+      }
+      expect(Buffer.concat(chunks).equals(png)).toBe(true)
     })
 
     it('derives the raw envelope from the headers when Destination is absent', async () => {

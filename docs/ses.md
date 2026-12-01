@@ -96,6 +96,23 @@ await ses.send(
 )
 ```
 
+### Attachments
+
+As in SES itself, attachments only travel inside a raw MIME message
+(`SendRawEmail` on v1, `Content.Raw` on v2) — `SendEmail` / `Content.Simple` has
+no attachment field. MailDev parses the MIME with the same pipeline as SMTP, so
+the parts are stored and exposed like any mail received over SMTP:
+
+```bash
+curl -s "http://localhost:1080/api/email/$ID" | jq '.attachments'
+curl -s -o hello.txt \
+  "http://localhost:1080/api/email/$ID/attachment/$GENERATED_FILENAME"
+```
+
+Inline parts (`Content-Disposition: inline` plus a `Content-ID`) are stored as
+attachments too, and MailDev rewrites their `cid:` references in the HTML to
+data URIs so the preview renders without a second request.
+
 ### AWS CLI
 
 `--no-sign-request` avoids needing credentials at all, since MailDev ignores
